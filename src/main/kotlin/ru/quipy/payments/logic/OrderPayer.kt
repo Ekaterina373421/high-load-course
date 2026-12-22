@@ -23,7 +23,7 @@ class OrderPayer {
     }
 
     @Autowired
-    private lateinit var paymentESService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>
+    private lateinit var paymentESService: PaymentJournal
 
     @Autowired
     private lateinit var paymentService: PaymentService

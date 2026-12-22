@@ -8,7 +8,7 @@ import okhttp3.RequestBody
 import org.slf4j.LoggerFactory
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
-import ru.quipy.common.utils.SlidingWindowRateLimiter
+import kotlinx.coroutines.*
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.SocketTimeoutException
@@ -21,7 +21,7 @@ import java.time.Duration
 import java.util.*
 import java.util.concurrent.CompletionException
 import java.util.concurrent.Executors
-import java.util.concurrent.Semaphore
+import kotlinx.coroutines.sync.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -29,7 +29,7 @@ import java.util.concurrent.atomic.AtomicInteger
 // Advice: always treat time as a Duration
 class PaymentExternalSystemAdapterImpl(
     private val properties: PaymentAccountProperties,
-    private val paymentESService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
+    private val paymentESService: PaymentJournal,
     private val paymentProviderHostPort: String,
     private val token: String,
     private val paymentFlowMetrics: PaymentFlowMetrics,
@@ -51,7 +51,7 @@ class PaymentExternalSystemAdapterImpl(
             }
         }
 
-        private val client = HttpClient.newBuilder().build()
+        private val client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).executor(Executors.newFixedThreadPool(32)).build()
     }
 
     private class AsyncPaymentState(
@@ -74,13 +74,13 @@ class PaymentExternalSystemAdapterImpl(
     private val parallelRequests = properties.parallelRequests
 
     // кейс 1. создаем rate limiter с лимитом из настроек аккаунта
-    private val rateLimiter = SlidingWindowRateLimiter(
-        rateLimitPerSec.toLong(),
-        Duration.ofMillis(SlidingWindowRateLimiter.WINDOW_MILLIS.toLong()),
-    )
+    private val rateLimiter = SmoothRateLimiter(minOf(rateLimitPerSec - 60, 1040).coerceAtLeast(1))
 
     // кейс 2. создаем окно in-flight запросов с лимитом из настроек аккаунта
-    private val inFlightSemaphore = Semaphore(parallelRequests, true)
+    private val inFlightSemaphore = Semaphore(parallelRequests)
+
+    // кейс 9: лимитер, слот и дедлайны ждём на корутинах, без тысяч потоков
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     init {
         require(attemptTimeoutMillis >= 0)
@@ -90,6 +90,10 @@ class PaymentExternalSystemAdapterImpl(
     }
 
     override fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long) {
+        scope.launch { pay(paymentId, amount, paymentStartedAt, deadline) }
+    }
+
+    private suspend fun pay(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long) {
         val transactionId = UUID.randomUUID()
         val state = AsyncPaymentState(paymentId, amount, paymentStartedAt, deadline, transactionId)
 
@@ -99,27 +103,20 @@ class PaymentExternalSystemAdapterImpl(
                 return
             }
 
-            // Вне зависимости от исхода оплаты важно отметить что она была отправлена.
-            // Это требуется сделать ВО ВСЕХ СЛУЧАЯХ, поскольку эта информация используется сервисом тестирования.
-            // Фиксируем регистрацию отправки в Event Store ровно один раз (до retry-цикла).
-            paymentESService.update(paymentId) {
-                it.logSubmission(success = true, transactionId, now(), Duration.ofMillis(now() - paymentStartedAt))
-            }
-
-            logger.info("[$accountName] Submit: $paymentId , txId: $transactionId")
-
-            if (!acquireInitialSlot(state)) {
-                finishPayment(state, null)
-                return
-            }
-
             dispatchAttempt(state)
         } catch (e: Exception) {
             handleUnexpectedFailure(state, e)
         }
     }
 
-    private fun acquireInitialSlot(state: AsyncPaymentState): Boolean {
+    // Вне зависимости от исхода оплаты важно отметить что она была отправлена (использует сервис тестирования)
+    private fun logSubmitted(state: AsyncPaymentState) {
+        paymentESService.update(state.paymentId) {
+            it.logSubmission(success = true, state.transactionId, now(), Duration.ofMillis(now() - state.paymentStartedAt))
+        }
+    }
+
+    private suspend fun acquireInitialSlot(state: AsyncPaymentState): Boolean {
         val pureHttpTimeMs = requestAverageProcessingTime.toMillis().coerceAtLeast(0)
         val minimumAttemptBudget = if (attemptTimeoutMillis > 0)
             attemptTimeoutMillis else pureHttpTimeMs
@@ -129,18 +126,13 @@ class PaymentExternalSystemAdapterImpl(
 
         if (slotTimeoutMillis <= 0) return false
 
-        val acquired = try {
-            inFlightSemaphore.tryAcquire(slotTimeoutMillis, TimeUnit.MILLISECONDS)
-        } catch (e: InterruptedException) {
-            Thread.currentThread().interrupt()
-            false
-        }
+        val acquired = withTimeoutOrNull(slotTimeoutMillis) { inFlightSemaphore.acquire() } != null
 
         state.slotAcquired = acquired
         return acquired
     }
 
-    private fun dispatchAttempt(state: AsyncPaymentState) {
+    private suspend fun dispatchAttempt(state: AsyncPaymentState) {
         val pureHttpTimeMs = requestAverageProcessingTime.toMillis().coerceAtLeast(0)
         val minimumAttemptBudget = if (attemptTimeoutMillis > 0)
             attemptTimeoutMillis else pureHttpTimeMs
@@ -153,7 +145,7 @@ class PaymentExternalSystemAdapterImpl(
         }
 
         val limiterStartedAt = System.nanoTime()
-        val permitted = rateLimiter.awaitPermission(state.deadlineAt - minimumAttemptBudget)
+        val permitted = withTimeoutOrNull(slotTimeoutMillis) { rateLimiter.acquire() } != null
         val limiterWaitNanos = System.nanoTime() - limiterStartedAt
         val dispatchWaitMillis = (now() - state.paymentStartedAt).coerceAtLeast(0)
 
@@ -169,14 +161,20 @@ class PaymentExternalSystemAdapterImpl(
             return
         }
 
+        // слот берём после лимитера, чтобы не держать его, пока ждём темп
+        if (!state.slotAcquired && !acquireInitialSlot(state)) {
+            finishPayment(state, state.finalBody)
+            return
+        }
+
         val remainingForHttp = state.deadlineAt - now()
-        if (remainingForHttp <= 0 || (attemptTimeoutMillis > 0 && remainingForHttp < attemptTimeoutMillis)) {
+        if (remainingForHttp <= requiredReserve) {
             finishPayment(state, state.finalBody)
             return
         }
 
         val httpTimeoutMillis = if (attemptTimeoutMillis > 0)
-            minOf(attemptTimeoutMillis, remainingForHttp) else remainingForHttp
+            minOf(attemptTimeoutMillis, remainingForHttp) else minOf(pureHttpTimeMs * 2 + 6_000, maxOf(remainingForHttp - 500, 1_000))
 
         val nextAttempt = state.attempts + 1
         val request = HttpRequest.newBuilder()
@@ -189,8 +187,9 @@ class PaymentExternalSystemAdapterImpl(
             .POST(HttpRequest.BodyPublishers.noBody())
             .build()
 
+        if (state.attempts == 0) logSubmitted(state)
         state.attempts = nextAttempt
-        logger.info(
+        logger.debug(
             "[$accountName] Dispatch: payment=${state.paymentId}, txId=${state.transactionId}, " +
                 "dispatchWaitMillis=$dispatchWaitMillis, " +
                 "limiterWaitMillis=${TimeUnit.NANOSECONDS.toMillis(limiterWaitNanos)}, " +
@@ -265,14 +264,14 @@ class PaymentExternalSystemAdapterImpl(
         val httpDurationNanos = System.nanoTime() - httpStartedAt
         paymentAttemptMetrics.recordHttp(accountName, httpOutcome, httpDurationNanos)
         paymentFlowMetrics.completed()
-        logger.info(
+        logger.debug(
             "[$accountName] HTTP completed: payment=${state.paymentId}, txId=${state.transactionId}, " +
                 "httpDurationMillis=${TimeUnit.NANOSECONDS.toMillis(httpDurationNanos)}, " +
                 "remainingMillis=${state.deadlineAt - now()}"
         )
 
         state.finalBody = body
-        logger.warn(
+        logger.debug(
             "[$accountName] Payment processed for txId: ${state.transactionId}, payment: ${state.paymentId}, " +
                 "succeeded: ${body.result}, message: ${body.message}, attempt=${state.attempts}"
         )
@@ -290,7 +289,7 @@ class PaymentExternalSystemAdapterImpl(
                 "[$accountName] Retry candidate: payment=${state.paymentId}, txId=${state.transactionId}, " +
                     "attempt=${state.attempts}, reason=$httpOutcome, remainingMillis=${state.deadlineAt - now()}"
             )
-            dispatchAttempt(state)
+            retry(state)
         } else {
             finishPayment(state, body)
         }
@@ -310,7 +309,7 @@ class PaymentExternalSystemAdapterImpl(
 
         paymentAttemptMetrics.recordHttp(accountName, httpOutcome, httpDurationNanos)
         paymentFlowMetrics.completed()
-        logger.info(
+        logger.debug(
             "[$accountName] HTTP completed: payment=${state.paymentId}, txId=${state.transactionId}, " +
                 "httpDurationMillis=${TimeUnit.NANOSECONDS.toMillis(httpDurationNanos)}, " +
                 "remainingMillis=${state.deadlineAt - now()}"
@@ -331,10 +330,14 @@ class PaymentExternalSystemAdapterImpl(
                 "[$accountName] Retry candidate: payment=${state.paymentId}, txId=${state.transactionId}, " +
                     "attempt=${state.attempts}, reason=$httpOutcome, remainingMillis=${state.deadlineAt - now()}"
             )
-            dispatchAttempt(state)
+            retry(state)
         } else {
             finishPayment(state, body)
         }
+    }
+
+    private fun retry(state: AsyncPaymentState) = scope.launch {
+        try { dispatchAttempt(state) } catch (e: Exception) { handleUnexpectedFailure(state, e) }
     }
 
     private fun finishPayment(state: AsyncPaymentState, result: ExternalSysResponse?) {
@@ -361,6 +364,7 @@ class PaymentExternalSystemAdapterImpl(
                         "dispatchWaitMillis=${(now() - state.paymentStartedAt).coerceAtLeast(0)}, " +
                         "remainingMillis=${state.deadlineAt - now()}, processingReserveMillis=$processingReserveMillis)"
                 )
+                logSubmitted(state)
                 paymentESService.update(state.paymentId) {
                     it.logProcessing(
                         false,
@@ -397,6 +401,7 @@ class PaymentExternalSystemAdapterImpl(
         if (!state.finished.compareAndSet(false, true)) return
 
         try {
+            if (state.attempts == 0) logSubmitted(state)
             when (e) {
                 is SocketTimeoutException, is HttpTimeoutException -> {
                     logger.error("[$accountName] Payment timeout for txId: ${state.transactionId}, payment: ${state.paymentId}", e)
@@ -478,3 +483,22 @@ class PaymentExternalSystemAdapterImpl(
 }
 
 public fun now() = System.currentTimeMillis()
+
+// Кейс 9: вложенные скользящие окна 1010/100/10 мс - разрешения не копятся в простое, нет всплесков
+class SmoothRateLimiter(rate: Int) {
+    private val windows = listOf(1010L, 100L, 10L).map { Triple(it * 1_000_000, (rate * it + 1009) / 1010, ArrayDeque<Long>()) }
+
+    private fun tryAcquire(): Long = synchronized(windows) {
+        val now = System.nanoTime()
+        val wait = windows.maxOf { (nanos, cap, sent) ->
+            while (sent.isNotEmpty() && now - sent.first() >= nanos) sent.removeFirst()
+            if (sent.size < cap) 0L else sent.first() + nanos - now
+        }
+        if (wait == 0L) windows.forEach { it.third.addLast(now) }
+        wait
+    }
+
+    suspend fun acquire() {
+        while (true) delay((tryAcquire().takeIf { it > 0 } ?: return) / 1_000_000 + 1)
+    }
+}

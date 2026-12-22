@@ -39,7 +39,7 @@ class PaymentAccountsConfig {
 
     @Bean
     fun accountAdapters(
-        paymentService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
+        paymentService: PaymentJournal,
         paymentFlowMetrics: PaymentFlowMetrics,
         paymentAttemptMetrics: PaymentAttemptMetrics,
         environment: Environment,
@@ -78,7 +78,7 @@ class PaymentAccountsConfig {
                         it.averageProcessingTime.toMillis().coerceAtLeast(0) * processingTimeMultiplier
                     ).toLong() + completionReserveMillis,
                     attemptTimeoutMillis = environment.getProperty("payment.attempt.${it.accountName}.timeout-millis", Long::class.java, 0L),
-                    maxAttempts = environment.getProperty("payment.attempt.${it.accountName}.max-attempts", Int::class.java, 2),
+                    maxAttempts = environment.getProperty("payment.attempt.${it.accountName}.max-attempts", Int::class.java, 1),
                     retryTimeouts = environment.getProperty("payment.attempt.${it.accountName}.retry-timeouts", Boolean::class.java, false),
                 )
             }

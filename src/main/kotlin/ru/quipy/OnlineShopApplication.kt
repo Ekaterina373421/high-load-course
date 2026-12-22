@@ -18,5 +18,8 @@ class OnlineShopApplication {
 }
 
 fun main(args: Array<String>) {
+    // на 1-2 ядрах JDK HttpClient создаёт по потоку на каждый ответ и захлёбывается под нагрузкой
+    if (Runtime.getRuntime().availableProcessors() < 3)
+        System.setProperty("java.util.concurrent.ForkJoinPool.common.parallelism", "4")
     runApplication<OnlineShopApplication>(*args)
 }

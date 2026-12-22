@@ -12,6 +12,7 @@ import kotlin.math.floor
 class PaymentSystemImpl(
     private val paymentAccounts: List<PaymentExternalSystemAdapter>,
     private val paymentFlowMetrics: PaymentFlowMetrics,
+    private val journal: PaymentJournal,
 ) : PaymentService {
     companion object {
         val logger = LoggerFactory.getLogger(PaymentSystemImpl::class.java)
@@ -51,8 +52,9 @@ class PaymentSystemImpl(
     @Synchronized
     override fun tryAdmit(deadlineAt: Long): PaymentAdmission {
         val nowMillis = System.currentTimeMillis()
-        if (burstCapacity <= 0) {
-            logger.warn("Admission rejected: no capacity, deadlineAt={}, remainingMillis={}", deadlineAt, deadlineAt - nowMillis)
+        // кейс 9: back pressure, если БД не успевает записывать события
+        if (burstCapacity <= 0 || journal.backlog > 120_000) {
+            logger.warn("Admission rejected: no capacity, journalBacklog={}, remainingMillis={}", journal.backlog, deadlineAt - nowMillis)
             return rejectAdmission(nowMillis, TimeUnit.SECONDS.toNanos(1))
         }
         val remainingMillis = deadlineAt - nowMillis -
